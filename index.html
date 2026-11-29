@@ -892,6 +892,32 @@ function getHolidays(){
 // v100: auto clock-out guard — a PAST-day record still clocked in / on break with no
 // time out is a forgotten clock-out. It is NOT paid until an admin enters the real time.
 function _isMissingOut(r){ return ['clocked_in','on_break'].includes(r?.status) && !r.time_out && !!r.date && r.date < today(); }
+// v110: late is charged only on days that are actually paid — not on a forgotten clock-out or absent day
+function _lateFor(r, eid){
+  if(!r || _isMissingOut(r) || r.status==='Absent' || r.status==='Missing clock-out' || (r.status==='clocked_out' && !r.time_out)) return 0;
+  return computeLateMinutes(r.time_in, eid);
+}
+// v110: read ALL rows (the cloud returns max 1000 per request). Throws on error so callers can warn.
+async function _sbAll(mk){
+  let all=[], from=0;
+  for(;;){
+    const {data,error} = await mk().range(from, from+999);
+    if(error) throw error;
+    all = all.concat(data||[]);
+    if(!data || data.length<1000) break;
+    from += 1000;
+  }
+  return all;
+}
+// v110: payroll stale-data warning (set when figures came from this device instead of the cloud)
+window._payStale = null;
+function _staleBanner(){
+  return window._payStale ? `<div style="background:#FEE2E2;border:2px solid #DC2626;color:#7F1D1D;padding:12px 14px;border-radius:10px;margin-bottom:12px;font-weight:600;font-size:14px">⚠️ ${window._payStale}<br><span style="font-weight:400">Check the internet connection, then press <b>Compute</b> again. Don't release pay from these figures.</span></div>` : '';
+}
+async function _staleOk(){
+  if(!window._payStale) return true;
+  return await _confirm(`⚠️ <b>These figures may be out of date.</b><br><br>${window._payStale}<br><br>Continue anyway?`);
+}
 // v102: night diff on a >16h shift (likely AM/PM typo) is paid only once the record is approved
 function _ndPay(r, c){ return (c && c.long && r?.approval_status!=='approved') ? 0 : (c?.nd||0); }
 // v107: absences = past days in the period with NO attendance record, excluding scheduled
@@ -1486,16 +1512,7 @@ function computeLateMinutes(timeInRaw, empId){
   return diffMinutes;
 }
 
-// ── PH REGULAR HOLIDAYS 2026 ──────────────────────────────────────────────────
-const REGULAR_HOLIDAYS_2026 = [
-  '2026-01-01','2026-04-02','2026-04-03','2026-04-09','2026-04-10',
-  '2026-05-01','2026-06-12','2026-08-24','2026-11-30','2026-12-25',
-  '2026-12-30','2026-12-31'
-];
-const SPECIAL_HOLIDAYS_2026 = [
-  '2026-01-25','2026-02-25','2026-04-11','2026-08-21',
-  '2026-10-31','2026-11-01','2026-11-02','2026-12-08','2026-12-24'
-];
+// v110: removed unused (and wrong) hard-coded 2026 holiday arrays — holidays come from getHolidays()
 
 function getHolidayType(date){
   const h = isHoliday(date);
@@ -1605,10 +1622,24 @@ function updateClock(){
 setInterval(updateClock,1000); updateClock();
 
 // ── TOAST ─────────────────────────────────────────────────────────────────────
-function toast(msg,dur=2500){
-  const t=document.getElementById('toast');
+// v110: plain-language messages for non-IT staff
+function _plainMsg(m){
+  return String(m)
+    .replace(/TypeError: /g,'')
+    .replace(/Failed to fetch|NetworkError[^,.!]*|Load failed|network request failed/gi,'no internet connection')
+    .replace(/JWT expired|invalid JWT[^,.!]*/gi,'your login expired — please log out and log in again')
+    .replace(/duplicate key value violates unique constraint[^,.!]*/gi,'this record already exists')
+    .replace(/new row violates row-level security policy[^,.!]*/gi,"your account isn't allowed to do this")
+    .replace(/Supabase/g,'cloud');
+}
+let _toastTimer=null;
+function toast(msg,dur){
+  const t=document.getElementById('toast'); if(!t) return;
+  msg=_plainMsg(msg);
+  if(dur==null) dur = /^\s*(❌|⚠|⛔)/.test(msg) ? 7000 : 2500; // v110: warnings/errors stay longer
   t.textContent=msg; t.classList.add('show');
-  setTimeout(()=>t.classList.remove('show'),dur);
+  t.onclick=()=>t.classList.remove('show'); // tap to close
+  clearTimeout(_toastTimer); _toastTimer=setTimeout(()=>t.classList.remove('show'),dur);
 }
 
 
@@ -1660,7 +1691,7 @@ function _confirm(msg, opts={}){
 
 // ── XSS escape helper ─────────────────────────────────────────────────────────
 function _esc(t){ return String(t??'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;'); }
-function empHover(empId,name){const today=new Date().toISOString().split('T')[0];const att=(load(KEYS.attendance)[empId]||[]).find(r=>r.date===today);const status=att?att.status:'Not Clocked';return `<span style="cursor:pointer;text-decoration:underline;border-bottom:2px dotted blue" title="${status}" onmouseover="this.style.background='#fffacd'" onmouseout="this.style.background=''">${_esc(name)}</span>`;}
+function empHover(empId,name){const today=window.today(); /* v110 PH date */const att=(load(KEYS.attendance)[empId]||[]).find(r=>r.date===today);const status=att?att.status:'Not Clocked';return `<span style="cursor:pointer;text-decoration:underline;border-bottom:2px dotted blue" title="${status}" onmouseover="this.style.background='#fffacd'" onmouseout="this.style.background=''">${_esc(name)}</span>`;}
 
 // ── MODAL ─────────────────────────────────────────────────────────────────────
 let _saveFn=null;
@@ -1907,6 +1938,7 @@ function navigate(label,fn){
   currentPage=label;
   document.getElementById('topbarTitle').textContent=label;
   buildNav(); closeSidebar();
+  try{ updateBackupBadge(); }catch(e){} // v110: keep badge + reminder after menu rebuild
   if(label!=='All Branches') stopOwnerDashRefresh();
   // Branch picker — Developer only (Owner uses normal owner dashboard flow)
   if(currentRole==='dev'){
@@ -3708,20 +3740,20 @@ function showAttendanceTracker(period='week'){
     dates=[td];
     title=`Daily Attendance Report`;
   }else if(period==='week'){
-    const sun=new Date(now);
-    sun.setDate(sun.getDate()-sun.getDay());
+    // v110: built from PH today() — was off by a day before 8 AM
+    const sun=new Date(today()+'T00:00:00Z');
+    sun.setUTCDate(sun.getUTCDate()-sun.getUTCDay());
     for(let i=0;i<7;i++){
       const d=new Date(sun);
-      d.setDate(d.getDate()+i);
-      dates.push(d.toISOString().split('T')[0]);
+      d.setUTCDate(d.getUTCDate()+i);
+      dates.push(d.toISOString().slice(0,10));
     }
     title=`Weekly Attendance Report`;
   }else if(period==='month'){
-    const yr=now.getFullYear(), mo=now.getMonth();
-    const fd=new Date(yr,mo,1);
-    const ld=new Date(yr,mo+1,0);
-    for(let d=new Date(fd);d<=ld;d.setDate(d.getDate()+1)){
-      dates.push(d.toISOString().split('T')[0]);
+    // v110: was always shifted one day back (showed Oct 31–Nov 29 for November)
+    const _ym=today().slice(0,7);
+    for(let d=new Date(_ym+'-01T00:00:00Z'); d.toISOString().slice(0,7)===_ym; d.setUTCDate(d.getUTCDate()+1)){
+      dates.push(d.toISOString().slice(0,10));
     }
     title=`Monthly Attendance Report`;
   }else if(period==='year'){
@@ -4507,6 +4539,7 @@ async function showPayroll(){
       </div>
     </div>
     
+    <div id="payStale"></div>
     <div id="payCards" class="pay-cards"></div>
     <div class="table-wrap pay-table"><div class="table-scroll">
       <table><thead><tr>
@@ -4523,6 +4556,7 @@ async function computePayroll(){
   const month=document.getElementById('payMonth')?.value||today().slice(0,7);
   const emps=load(KEYS.employees);
   _payrollData=[];
+  window._payStale = null; // v110
   
   // Fetch attendance from Supabase
   let att = {};
@@ -4534,12 +4568,13 @@ async function computePayroll(){
       const nextYr = parseInt(mo) === 12 ? parseInt(yr) + 1 : parseInt(yr);
       const nextMonthStr = `${nextYr}-${String(nextMo).padStart(2,'0')}-01`;
       
-      const {data: records, error: attErr} = await _sb.from('time_clock')
-        .select('*')
+      if(!branchUUID) throw new Error('branch not found in cloud');
+      // v110: read every row (was capped at 1000 by the cloud)
+      const records = await _sbAll(()=>_sb.from('time_clock').select('*')
         .eq('branch_id', branchUUID)
         .gte('date', month + '-01')
-        .lt('date', nextMonthStr);
-      if(attErr) throw attErr;
+        .lt('date', nextMonthStr)
+        .order('date'));
 
       if(records){
         records.forEach(r => {
@@ -4580,9 +4615,13 @@ async function computePayroll(){
     } catch(e) {
       console.error('Attendance fetch error:', e);
       att = load(KEYS.attendance) || {}; // Fallback to localStorage
+      // v110: never silently — warn loudly and block release
+      window._payStale = "Couldn't reach the cloud, so this payroll uses the copy saved on this device. It may be missing recent days.";
+      toast('⚠️ No connection — payroll figures may be out of date', 8000);
     }
   } else {
     att = load(KEYS.attendance) || {};
+    window._payStale = "No cloud connection, so this payroll uses the copy saved on this device. It may be missing recent days."; // v110
   }
   
   const rows=Object.entries(emps).filter(([,e])=>e.status==='Active'&&(isOwner()||!e.branch||e.branch===getBranch())).map(([eid,e])=>{
@@ -4602,7 +4641,7 @@ async function computePayroll(){
     const halfDays   = recs.filter(r=>r.status==='Half-day').length;
     const otHours    = recs.reduce((s,r)=>s+parseFloat(r.ot_hours||0),0);
     const ndHours    = recs.reduce((s,r)=>s+parseFloat(r.nd_hours||0),0);
-    const lateMinutes= recs.reduce((s,r)=>s+computeLateMinutes(r.time_in, eid),0);
+    const lateMinutes= recs.reduce((s,r)=>s+_lateFor(r, eid),0); // v110
     const regHolDays = recs.filter(r=>_isWorkedRec(r)&&(getHolidayType(r.date)||r.holiday)==='Regular Holiday').length;
     const speHolDays = recs.filter(r=>_isWorkedRec(r)&&(getHolidayType(r.date)||r.holiday)==='Special Holiday').length;
     // v70: OT hours worked on holidays get the higher premium
@@ -4657,6 +4696,7 @@ async function computePayroll(){
   const payBody = document.getElementById('payBody');
   if(payBody) payBody.innerHTML=rows;
   try{ _renderPayCards(month); }catch(e){ console.warn('[payCards]', e); } // v105
+  const _ps=document.getElementById('payStale'); if(_ps) _ps.innerHTML=_staleBanner(); // v110
 }
 
 async function showPayslip(empId, month, startDate, endDate){
@@ -4674,9 +4714,11 @@ async function showPayslip(empId, month, startDate, endDate){
   let attRecords = [];
   if(_sb){
     try {
-      const {data} = await _sb.from('time_clock').select('*').eq('employee_id', empId).gte('date', startDate).lte('date', endDate);
-      if(data) attRecords = data;
-    } catch(e) { console.error('Supabase attendance fetch error:', e); }
+      attRecords = await _sbAll(()=>_sb.from('time_clock').select('*').eq('employee_id', empId).gte('date', startDate).lte('date', endDate).order('date')); // v110
+    } catch(e) {
+      console.error('Supabase attendance fetch error:', e);
+      _alert("Couldn't load time records from the cloud, so this payslip can't be made right now. Check the internet connection and try again.", '⚠️'); return; // v110: was silently a 0-day payslip
+    }
   }
   
   // v71: cloud is the source of truth (same as the payroll register). Only fall
@@ -4691,6 +4733,7 @@ async function showPayslip(empId, month, startDate, endDate){
       return r.date >= startDate && r.date <= endDate;
     });
     console.log(`(offline) Attendance from localStorage for ${empId}:`, attRecords.length, 'records');
+    toast('⚠️ Offline — this payslip uses the copy saved on this device. Double-check before releasing.', 8000); // v110
   }
   
   console.log(`Payslip ${empId}: ${startDate} to ${endDate} = ${attRecords.length} records`);
@@ -4760,7 +4803,7 @@ async function showPayslip(empId, month, startDate, endDate){
   attRecords.forEach(r=>{
     const tIn  = _timeOnly(r.time_in);
     const tOut = _timeOnly(r.time_out);
-    lateMinutes += computeLateMinutes(r.time_in, empId);
+    lateMinutes += _lateFor(r, empId); // v110
     if(!tIn || !tOut) return;
     const _c = computeOT(tIn, tOut), ot=_c.ot, nd=_ndPay(r,_c); // v102
     otHours += (r.approval_status===undefined||r.approval_status==='approved') ? ot : 0; ndHours += nd; // v100: unapproved OT not paid (same as register)
@@ -5220,9 +5263,11 @@ async function generatePayslipBatch(period){
     let attRecords = [];
     if(_sb){
       try {
-        const {data} = await _sb.from('time_clock').select('*').eq('employee_id', empId).gte('date', startDate).lt('date', endDate);
-        if(data) attRecords = data;
-      } catch(e) {}
+        attRecords = await _sbAll(()=>_sb.from('time_clock').select('*').eq('employee_id', empId).gte('date', startDate).lt('date', endDate).order('date')); // v110
+      } catch(e) {
+        console.error('Batch fetch error', e);
+        _alert(`Couldn't load time records for ${_esc(emp.name||empId)} from the cloud. No payslips were made — check the internet connection and try again.`, '⚠️'); return; // v110: was silently skipping the employee
+      }
     }
     
     // Calculate
@@ -5261,7 +5306,7 @@ async function generatePayslipBatch(period){
     // approved OT (holiday/rest-day rates), night diff, late, rest day, unworked RH.
     let _ot=0,_nd=0,_late=0,_otRH=0,_otSH=0,_otRD=0;
     attRecords.forEach(r=>{
-      _late += computeLateMinutes(r.time_in, empId);
+      _late += _lateFor(r, empId); // v110
       const tIn=_timeOnly(r.time_in), tOut=_timeOnly(r.time_out); if(!tIn||!tOut) return;
       const _c=computeOT(tIn,tOut), ot=_c.ot; _nd+=_ndPay(r,_c); // v102
       if(!(r.approval_status===undefined||r.approval_status==='approved')) return;
@@ -5347,6 +5392,7 @@ async function generatePayslipBatch(period){
 function toggleAllEmps(el){document.querySelectorAll('.emp-chk').forEach(c=>c.checked=el.checked);}
 async function confirmPayrollRun(){
   if(!_payrollData.length){ toast('⚠️ Compute payroll first'); return; }
+  if(window._payStale){ _alert("Payroll can't be confirmed while the figures may be out of date. Check the internet connection and press Compute again.", '⚠️'); return; } // v110
 
   // Guard against double-confirming the same month (would deduct loan
   // amortizations twice). Check for an existing confirmed run first.
@@ -5425,8 +5471,9 @@ async function confirmPayrollRun(){
   toast(`✅ Payroll confirmed! ${updated} loan(s) updated.`);
 }
 
-function exportPayroll(){
+async function exportPayroll(){
   if(!_payrollData.length){toast('⚠️ Compute payroll first');return;}
+  if(!(await _staleOk())) return; // v110
   const rows=[['ID','Name','Branch','Daily Rate','Days Worked','Basic Gross',
     'OT Pay','Night Diff','Late Deduction','Holiday Pay','Rest Day Pay','Gross Pay',
     'SSS','PhilHealth','Pag-IBIG','Tax','Loan','Total Deductions','Net Pay',
@@ -5447,8 +5494,9 @@ function exportPayroll(){
 // columns deleted/reordered) to match whatever exact template the bank/GCash
 // provides. This does NOT move money — it only prepares the file for the
 // owner to upload themselves.
-function exportDisbursementCSV(){
+async function exportDisbursementCSV(){
   if(!_payrollData.length){toast('⚠️ Compute payroll first');return;}
+  if(!(await _staleOk())) return; // v110
   const emps = load(KEYS.employees);
   const month = document.getElementById('payMonth')?.value || today().slice(0,7);
   const missing = [];
@@ -5471,8 +5519,9 @@ function exportDisbursementCSV(){
   }
 }
 
-function exportPayrollPDF(){
+async function exportPayrollPDF(){
   if(!_payrollData.length){toast('⚠️ Compute payroll first');return;}
+  if(!(await _staleOk())) return; // v110
   
   const month = document.getElementById('payMonth')?.value || today().slice(0,7);
   const [yr, mo] = month.split('-');
@@ -7769,7 +7818,7 @@ async function _monthPayrollByBranch(month){
       const nextMonthStr = `${nextYr}-${String(nextMo).padStart(2,'0')}-01`;
       const [bRes, rRes] = await Promise.all([
         _sb.from('branches').select('id,name'),
-        _sb.from('time_clock').select('*').gte('date', month+'-01').lt('date', nextMonthStr)
+        _sbAll(()=>_sb.from('time_clock').select('*').gte('date', month+'-01').lt('date', nextMonthStr).order('date')).then(data=>({data}),error=>({error})) // v110
       ]);
       if(bRes.error) throw bRes.error;
       if(rRes.error) throw rRes.error;
@@ -7807,7 +7856,7 @@ async function _monthPayrollByBranch(month){
       const hd   = recs.filter(r=>r.status==='Half-day').length;
       const otH  = recs.reduce((s,r)=>s+parseFloat(r.ot_hours||0),0);
       const ndH  = recs.reduce((s,r)=>s+parseFloat(r.nd_hours||0),0);
-      const lateMin = recs.reduce((s,r)=>s+computeLateMinutes(r.time_in, eid),0);
+      const lateMin = recs.reduce((s,r)=>s+_lateFor(r, eid),0); // v110
       const regHol  = recs.filter(r=>_isWorkedRec(r)&&(getHolidayType(r.date)||r.holiday)==='Regular Holiday').length;
       const speHol  = recs.filter(r=>_isWorkedRec(r)&&(getHolidayType(r.date)||r.holiday)==='Special Holiday').length;
       const otRegHol= recs.filter(r=>_isWorkedRec(r)&&(getHolidayType(r.date)||r.holiday)==='Regular Holiday').reduce((s,r)=>s+parseFloat(r.ot_hours||0),0); // v70
@@ -8357,7 +8406,7 @@ function showHolidayManager(){
 
 function addHolidayRow(){
   const hols = getHolidays();
-  const today = new Date().toISOString().split('T')[0];
+  const today = window.today(); // v110 PH date
   hols.push({date: today, name: 'New Holiday', type: 'RH', rate: 1.0});
   save(KEYS.holidays, hols);
   syncToCloud(KEYS.holidays, hols).catch(e=>console.error('[SYNC]',e));
@@ -9478,6 +9527,7 @@ function _markBackupDue(type){ _backupDue[type] = true; updateBackupBadge(); }
 function _markBackupDone(type){ _backupDue[type] = false; localStorage.setItem(`backup_last_${type}`, new Date().toISOString()); updateBackupBadge(); }
 
 function updateBackupBadge(){
+  try{ _updateBackupNag(); }catch(e){} // v110
   const totalDue = Object.values(_backupDue).filter(Boolean).length;
   // Update badge on all Backup nav items
   document.querySelectorAll('#nav .nav-item').forEach(el=>{
@@ -9500,8 +9550,10 @@ function updateBackupBadge(){
 // v106: manual backup/transfer tools (were loose buttons at the bottom of the side menu)
 function _backupToolsHTML(){
   const b=(lbl,js,warn)=>`<button class="btn btn-sm ${warn?'btn-secondary':'btn-primary'}" style="flex:1 1 45%" onclick="${js}">${lbl}</button>`;
-  return `<div style="margin-bottom:14px;padding:12px;border:1.5px dashed var(--border);border-radius:10px">
-    <div style="font-weight:700;font-size:13px;margin-bottom:8px">Manual tools</div>
+  const due=Object.values(_backupDue).some(Boolean);
+  return `<button class="btn btn-primary" style="width:100%;padding:14px;font-size:16px;margin-bottom:12px" onclick="_backupAllNow()">💾 ${due?'Back up now (overdue)':'Back up now'}</button>
+  <details style="margin-bottom:14px;padding:12px;border:1.5px dashed var(--border);border-radius:10px"><summary style="cursor:pointer;font-weight:700;font-size:13px">⚙️ Advanced tools (IT only)</summary>
+    <div style="font-weight:700;font-size:13px;margin:8px 0">Manual tools</div>
     <div style="display:flex;flex-wrap:wrap;gap:8px">
       ${b('💾 Download backup now','exportBackup()')}
       ${b('👥 Export employees','exportEmployeesForBranch()')}
@@ -9509,7 +9561,28 @@ function _backupToolsHTML(){
       ${b('📥 Import employees file…',"document.getElementById('sbImportEmps').click()",1)}
       ${!isOwner()?b('📤 Send to Main Branch','sendToMain()',1):''}
       ${currentRole==='dev'?b('☁️ Restore from Cloud','showCloudBackups()',1):''}
-    </div></div>`;
+    </div></details>`;
+}
+// v110: one tap backs up and clears every overdue reminder
+function _backupAllNow(){
+  generateBackupCSV();
+  ['daily','bimonthly','monthly'].forEach(t=>{ if(_backupDue[t]) _markBackupDone(t); });
+  _markBackupDone('daily');
+  toast('💾 Backup saved to this device\'s Downloads folder');
+  closeModal();
+}
+// v110: reminder strip at the bottom — hard to miss, hidden on the Time Kiosk
+let _backupNagHidden=false;
+function _updateBackupNag(){
+  let el=document.getElementById('backupNag');
+  const show = !_backupNagHidden && typeof isAdmin==='function' && isAdmin() && currentPage!=='Time Kiosk' && Object.values(_backupDue).some(Boolean);
+  if(!show){ if(el) el.remove(); return; }
+  if(!el){
+    el=document.createElement('div'); el.id='backupNag';
+    el.style.cssText='position:fixed;left:12px;right:12px;bottom:12px;z-index:900;background:#FEF3C7;border:2px solid #F59E0B;color:#78350F;border-radius:12px;padding:10px 12px;display:flex;align-items:center;gap:10px;box-shadow:0 4px 14px rgba(0,0,0,.15);font-size:14px';
+    el.innerHTML='<span style="flex:1"><b>💾 Backup overdue.</b> Keep a copy of your records in case anything goes wrong.</span><button class="btn btn-primary btn-sm" onclick="_backupAllNow()">Back up now</button><button class="btn btn-secondary btn-sm" onclick="_backupNagHidden=true;_updateBackupNag()">Later</button>';
+    document.body.appendChild(el);
+  }
 }
 function showBackupManager(){
   const lastDa = localStorage.getItem('backup_last_daily');
@@ -9566,7 +9639,7 @@ else setSyncBar('syncing','☁ Supabase ready');
 if('serviceWorker' in navigator){
   window.addEventListener('load', ()=>{
     // ?v= busts GitHub Pages cache so browser always fetches latest sw.js
-    const _SW_VER = 'dcpayroll-v109';
+    const _SW_VER = 'dcpayroll-v110';
     navigator.serviceWorker.register('./sw.js?v='+_SW_VER).then(reg=>{
       console.log('[PWA] ✅ Service worker ready');
 
