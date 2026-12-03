@@ -2178,6 +2178,35 @@ function getActiveLoanDeduction(eid){
 // ══════════════════════════════════════════════════════════════════════════════
 // DASHBOARD
 // ══════════════════════════════════════════════════════════════════════════════
+// v112: BIR deadline banner on dashboards (Jan 1 – Feb 28/29, admins only)
+function _birDeadlineBanner(){
+  try{
+    if(typeof isAdmin!=='function' || !isAdmin()) return '';
+    const td=(typeof today==='function'?today():new Date().toISOString().slice(0,10)); // PH date YYYY-MM-DD
+    const [y,m]=td.split('-').map(Number);
+    if(m>2) return '';
+    const toMs=s=>{const [a,b,c]=s.split('-').map(Number);return Date.UTC(a,b-1,c);};
+    const now=toMs(td);
+    const jan31=Date.UTC(y,0,31), feb28=Date.UTC(y,1,28);
+    const days=t=>Math.round((t-now)/86400000);
+    const d2316=days(jan31), d1604=days(feb28);
+    if(d1604<0) return '';
+    const urgent=(d2316>=0&&d2316<=7)||(d2316<0&&d1604<=7);
+    const bg=urgent?'#FEE2E2':'#FEF3C7', bd=urgent?'#DC2626':'#D97706', fg=urgent?'#991B1B':'#92400E';
+    const lbl=n=>n===0?'<b>due TODAY</b>':`due in <b>${n} day${n===1?'':'s'}</b>`;
+    const line2316 = d2316>=0
+      ? `Give <b>BIR 2316</b> to employees — ${lbl(d2316)} (Jan 31)`
+      : `BIR 2316 deadline (Jan 31) has passed — make sure all were issued`;
+    const prevYr=y-1;
+    return `<div onclick="navigate('BIR 2316','showBIR2316')" title="Open BIR 2316" style="cursor:pointer;background:${bg};border:1.5px solid ${bd};color:${fg};border-radius:10px;padding:10px 14px;margin-bottom:12px;font-size:13px;line-height:1.6">
+      📅 <b>BIR deadlines for ${prevYr} payroll</b><br>
+      • ${line2316}<br>
+      • File <b>BIR 1604-CF</b> + Alphalist — ${lbl(d1604)} (Feb 28)
+      <div style="font-size:11px;opacity:.8;margin-top:2px">Tap to open BIR 2316 →</div>
+    </div>`;
+  }catch(e){ return ''; }
+}
+
 function showDashboard(){
   // Owner/Dev: Show branch picker prompt if no branch selected
   if(isOwner() && !getBranch()){
@@ -2301,7 +2330,7 @@ function showDashboard(){
     (recs||[]).some(r=>r.status==='Approved'&&r.start_date<=td&&r.end_date>=td)
   ).map(([eid])=>eid);
 
-  document.getElementById('main').innerHTML=`
+  document.getElementById('main').innerHTML=`${_birDeadlineBanner()}
     <div class="section-header" style="margin-bottom:12px">
       <div class="section-title">📊 Real-Time Status</div>
       ${isOwner()
@@ -7339,7 +7368,7 @@ function showOwnerDashboard(){
   updateOwnerNavBadges();
   startOwnerDashRefresh();
 
-  document.getElementById('main').innerHTML=`
+  document.getElementById('main').innerHTML=`${_birDeadlineBanner()}
     <div class="cards" style="grid-template-columns:repeat(4,1fr)">
       <div class="card" style="border-color:var(--blue);cursor:pointer" onclick="showAllEmployees('','All')" title="View all employees">
         <div class="card-val" style="color:var(--blue)">${totalEmps}</div><div class="card-lbl">👥 Total Employees</div></div>
