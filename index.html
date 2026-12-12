@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="mobile-web-app-capable" content="yes">
@@ -211,6 +211,32 @@ Resources:`;for(let t of c){if(!t||typeof t!=`string`)throw Error(`@supabase/aut
 /* v108: payslips readable on phones (amount column was pushed off-screen) */
 .payslip-doc table{display:table!important;width:100%!important}.payslip-doc td,.payslip-doc th{white-space:normal!important}
 @media(max-width:600px){.payslip-doc{padding:16px!important}.payslip-doc td,.payslip-doc th{padding:8px 6px!important;font-size:12px!important}}</style>
+<style>/* v113: phones & tablets — finger-size buttons, no iPhone zoom-in on inputs, bottom-sheet modals, tablet grid */
+@media (pointer:coarse){
+  .btn{min-height:44px;padding:10px 16px;font-size:14px}
+  .btn-sm,.btn.btn-sm{min-height:38px;padding:8px 12px}
+  .form-control,select,textarea,input:not([type=checkbox]):not([type=radio]){font-size:16px!important}
+  .form-control,select{min-height:44px}
+  input[type=checkbox],input[type=radio]{width:20px;height:20px}
+  .nav-item{padding:13px 14px;font-size:15px}
+  .modal-close,.menu-btn{min-width:44px;min-height:44px}
+  .menu-btn{font-size:26px}
+  tbody td{padding:12px}
+  tbody tr:hover{background:inherit}
+}
+@media (max-width:600px){
+  .overlay{padding:0;align-items:flex-end}
+  .modal{max-width:100%!important;max-height:94vh}
+  .modal-header,.modal-body,.modal-footer{padding-left:16px;padding-right:16px}
+  .modal-footer{padding-bottom:calc(14px + env(safe-area-inset-bottom))}
+  .cards{gap:8px}.card{padding:12px}.card-val{font-size:20px}
+  .main{padding:12px 10px calc(20px + env(safe-area-inset-bottom))}
+}
+@media (min-width:601px) and (max-width:1024px){
+  .cards{grid-template-columns:repeat(3,1fr)}
+  .modal{max-width:640px}
+}
+@media (max-width:1024px){#clock,.topbar-clock{display:none!important}}</style>
 </head>
 <body>
 
@@ -940,6 +966,55 @@ function _absenceDates(eid, recs, startStr, endStr){
     d.setDate(d.getDate()+1);
   }
   return out;
+}
+function _dayBefore(ds){ const d=new Date(ds+'T00:00:00'); d.setDate(d.getDate()-1); return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`; }
+// v113: unworked Regular Holiday pay (DOLE rule). Paid only if the employee
+// worked, or was on paid leave, on the last workday before the holiday
+// (rest days / other holidays in between are skipped). Never before the hire
+// date, never for a holiday that hasn't happened yet.
+function _rhPayableDates(eid, recs, startStr, endStr, empObj){
+  const emp = empObj || (load(KEYS.employees)||{})[eid] || {};
+  const hired = emp.date_hired || emp.dateHired || '';
+  const hasRD = Array.isArray(emp.rest_days) && emp.rest_days.length>0;
+  const PAID = ['Vacation Leave','Sick Leave','Emergency Leave','Paternity Leave'];
+  const lv = ((load(KEYS.leaves)||{})[eid]||[]).filter(l=>l.status==='Approved'&&PAID.includes(l.type)&&l.start_date&&l.end_date);
+  const worked = new Set((recs||[]).filter(_isWorkedRec).map(r=>r.date));
+  const absent = new Set((recs||[]).filter(r=>r.status==='Absent').map(r=>r.date));
+  const tdy = today();
+  return getHolidays().filter(h=>{
+    if(h.type!=='RH' || h.date<startStr || h.date>endStr || worked.has(h.date)) return false;
+    if(h.date>tdy) return false;               // not yet happened
+    if(hired && h.date<hired) return false;    // before hire date
+    let p = h.date;
+    for(let i=0;i<10;i++){
+      p = _dayBefore(p);
+      if(p<startStr) return true;              // outside this period's records — can't check, so pay
+      if(isRestDayDate(p,eid) || isHoliday(p)) continue;
+      if(hired && p<hired) return false;
+      if(worked.has(p) || lv.some(l=>l.start_date<=p&&p<=l.end_date)) return true;
+      if(absent.has(p)) return false;
+      return !hasRD;                           // no record: absent only if rest days are set up
+    }
+    return true;
+  }).map(h=>h.date);
+}
+// v113: actual taxable pay for a date range (same pay rules as the batch
+// payslips). Used so 2nd-half tax is on the real month, not 22 standard days.
+function _rangeTaxable(eid, recs, startStr, endStr){
+  const emp=(load(KEYS.employees)||{})[eid]||{}; const rate=parseFloat(emp.daily_rate||0);
+  recs=(recs||[]).filter(r=>r.date>=startStr&&r.date<=endStr);
+  if(!recs.length||!rate) return 0;
+  const ht=r=>getHolidayType(r.date)||r.holiday;
+  const dp=recs.filter(r=>(r.status==='clocked_in'&&!_isMissingOut(r))||r.status==='Present'||r.status==='Late'||(r.status==='clocked_out'&&r.time_in&&r.time_out)).length;
+  const hd=recs.filter(r=>r.status==='Half-day').length;
+  const rh=recs.filter(r=>_isWorkedRec(r)&&ht(r)==='Regular Holiday').length, sh=recs.filter(r=>_isWorkedRec(r)&&ht(r)==='Special Holiday').length;
+  let ot=0,nd=0,late=0,oRH=0,oSH=0,oRD=0;
+  recs.forEach(r=>{ late+=_lateFor(r,eid); const tIn=_timeOnly(r.time_in),tOut=_timeOnly(r.time_out); if(!tIn||!tOut) return;
+    const c=computeOT(tIn,tOut); nd+=_ndPay(r,c); if(!(r.approval_status===undefined||r.approval_status==='approved')) return;
+    ot+=c.ot; const t=ht(r); if(t==='Regular Holiday') oRH+=c.ot; else if(t==='Special Holiday') oSH+=c.ot; else if(_isWorkedRec(r)&&isRestDayDate(r.date,eid)) oRD+=c.ot; });
+  const rd=recs.filter(r=>_isWorkedRec(r)&&isRestDayDate(r.date,eid)&&!['Regular Holiday','Special Holiday'].includes(ht(r))).length;
+  const x=computeNetPay(rate, dp+hd*0.5, 0, hd, 0, ot, nd, {regular:rh,special:sh}, {}, late, {regHol:oRH,speHol:oSH,restDay:oRD}, _rhPayableDates(eid,recs,startStr,endStr,emp).length, rd);
+  return Math.max(x.gross - x.lateDeduction, 0);
 }
 function _absText(list){ return list.length ? `${list.length} day(s) — ${list.map(x=>x.slice(5).replace('-','/')).join(', ')}` : 'None'; }
 function _isWorkedRec(r){ return (['Present','Late','clocked_in'].includes(r?.status) && !_isMissingOut(r)) || (r?.status==='clocked_out' && !!r.time_in); }
@@ -2127,7 +2202,7 @@ function computeNetPay(dailyRate, daysWorked=null, absences=0, halfDays=0, loanD
   const sss = computeSSS(fullMonthly);
   const ph  = computePH(fullMonthly);
   const pi  = computePagibig(fullMonthly);
-  const tax = computeTax(Math.max(gross - sss - ph - pi - totalAllow, 0)); // allowances not taxable
+  const tax = computeTax(Math.max(gross - sss - ph - pi - totalAllow - lateDeduction, 0)); // allowances not taxable; v113: late pay deducted is not taxable income
   const totalDed = sss + ph + pi + tax + loanDeduction + lateDeduction;
 
   // ── v73: never emit a negative net (N-3) ──────────────────────────────────
@@ -4679,7 +4754,7 @@ async function computePayroll(){
     // v70: unworked regular holidays this month (only for employees with attendance)
     const _workedDates = new Set(recs.filter(_isWorkedRec).map(r=>r.date)); // v100: absent rec on a RH still gets unworked-RH pay
     const _hasAttUR = daysPresent+absences+halfDays > 0;
-    const unworkedRegHol = _hasAttUR ? getHolidays().filter(h=>h.type==='RH' && h.date.startsWith(month) && !_workedDates.has(h.date)).length : 0;
+    const unworkedRegHol = _hasAttUR ? _rhPayableDates(eid, recs, month+'-01', _lastDayOfMonth(month)).length /* v113 */ : 0;
 
     // v91: Rest Day pay — a scheduled rest day actually worked, and not also
     // a holiday (holiday pay already covers that date, no double premium).
@@ -4883,7 +4958,7 @@ async function showPayslip(empId, month, startDate, endDate){
   const basicPay = rate * daysWorked;
   // v100: unworked regular holidays (100%) and monthly allowances were in the register but missing here
   const _wdP = new Set(attRecords.filter(_isWorkedRec).map(r=>r.date));
-  const unworkedRegHolDays = getHolidays().filter(h=>h.type==='RH' && h.date>=startDate && h.date<=endDate && !_wdP.has(h.date)).length;
+  const unworkedRegHolDays = _rhPayableDates(empId, attRecords, startDate, endDate).length /* v113 */;
   const unworkedRegHolPay = Math.round(rate*unworkedRegHolDays*100)/100;
   const allowPay = Math.round(totalAllowances(emp.allowances||{}) * (deductionType==='full_month'?1:0.5) * 100)/100; // monthly allowance, split per cutoff
   const gross = basicPay + otPay + ndPay + holidayPay + restDayPay + unworkedRegHolPay + allowPay;
@@ -4897,7 +4972,10 @@ async function showPayslip(empId, month, startDate, endDate){
     const monthlySSS = computeSSS(fullMonthGross);
     const monthlyPH = computePH(fullMonthGross);
     const monthlyPI = computePagibig(fullMonthGross);
-    const monthlyBIR = Math.round(computeTax(Math.max(fullMonthGross - monthlySSS - monthlyPH - monthlyPI, 0))*100)/100;
+    // v113: tax on ACTUAL taxable pay (same as the Payroll register) — was on the
+    // standard 22-day salary, so OT/holiday pay and absences were ignored and the
+    // payslip tax didn't match the register.
+    const monthlyBIR = Math.round(computeTax(Math.max(gross - allowPay - lateDeduction - monthlySSS - monthlyPH - monthlyPI, 0))*100)/100;
     
     pay = {
       daysWorked, basic: basicPay, otPay, ndPay, gross, lateMinutes, lateDeduction,
@@ -4928,7 +5006,15 @@ async function showPayslip(empId, month, startDate, endDate){
   } else if(deductionType === 'second_half'){
     // 2nd Half: monthly withholding tax (BIR TRAIN table), no contributions
     const _sssM = computeSSS(fullMonthGross), _phM = computePH(fullMonthGross), _piM = computePagibig(fullMonthGross);
-    const monthlyBIR = Math.round(computeTax(Math.max(fullMonthGross - _sssM - _phM - _piM, 0))*100)/100;
+    // v113: tax on the ACTUAL month (1st half + this 2nd half), not 22 standard days
+    const _mo = startDate.slice(0,7);
+    let _h1 = [];
+    if(_sb){
+      try{ _h1 = await _sbAll(()=>_sb.from('time_clock').select('*').eq('employee_id', empId).gte('date', _mo+'-01').lte('date', _mo+'-15').order('date')); }
+      catch(e){ console.error(e); _alert("Couldn't load the 1st-half time records, so the tax can't be worked out. Check the internet connection and try again.", '⚠️'); return; }
+    } else { _h1 = Object.values((load(KEYS.attendance)||{})[empId]||{}); }
+    const _taxable = _rangeTaxable(empId, _h1, _mo+'-01', _mo+'-15') + Math.max(gross - allowPay - lateDeduction, 0);
+    const monthlyBIR = Math.round(computeTax(Math.max(_taxable - _sssM - _phM - _piM, 0))*100)/100;
     
     pay = {
       daysWorked, basic: basicPay, otPay, ndPay, gross, lateMinutes, lateDeduction,
@@ -5346,17 +5432,26 @@ async function generatePayslipBatch(period){
     });
     const _rdDays = attRecords.filter(r=>_isWorkedRec(r)&&isRestDayDate(r.date,empId)&&!['Regular Holiday','Special Holiday'].includes(getHolidayType(r.date)||r.holiday)).length;
     const _wdB = new Set(attRecords.filter(_isWorkedRec).map(r=>r.date));
-    const _unwRH = getHolidays().filter(h=>h.type==='RH'&&h.date>=startDate&&h.date<endDate&&!_wdB.has(h.date)).length; // endDate is exclusive here
+    const _unwRH = _rhPayableDates(empId, attRecords, startDate, _dayBefore(endDate)).length; // v113; endDate is exclusive here
     const _half = period==='first_half'||period==='second_half';
     const _absB = _absenceDates(empId, attRecords, startDate, (()=>{const x=new Date(endDate+'T00:00:00');x.setDate(x.getDate()-1);return `${x.getFullYear()}-${String(x.getMonth()+1).padStart(2,'0')}-${String(x.getDate()).padStart(2,'0')}`;})()); // v107
     const _allowArg = _half ? {other: totalAllowances(allowances)/2} : allowances;
     const _x = computeNetPay(rate, daysWorked, daysAbsent, daysHalfDay, _half?0:loanDed, _ot, _nd, {regular:regHolDays, special:speHolDays}, _allowArg, _late, {regHol:_otRH,speHol:_otSH,restDay:_otRD}, _unwRH, _rdDays);
 
+    // v113: 2nd-half tax on the ACTUAL month (1st half + 2nd half)
+    let _taxH2 = _taxM;
+    if(period==='second_half'){
+      let _h1 = [];
+      if(_sb){ try{ _h1 = await _sbAll(()=>_sb.from('time_clock').select('*').eq('employee_id', empId).gte('date', month+'-01').lte('date', month+'-15').order('date')); }catch(e){ console.error('Batch 1st-half fetch error', e); _h1 = null; toast('⚠️ Couldn\'t load 1st-half records for '+_esc(emp.name)+' — tax uses the standard salary', 6000); } }
+      else _h1 = Object.values((load(KEYS.attendance)||{})[empId]||{});
+      if(_h1){ const _tx = _rangeTaxable(empId, _h1, month+'-01', month+'-15') + Math.max(_x.gross - _x.totalAllow - _x.lateDeduction, 0);
+        _taxH2 = Math.round(computeTax(Math.max(_tx - _sssM - _phM - _piM, 0))*100)/100; }
+    }
     let pay;
     if(_half){
       pay = { ..._x, basic: rate*daysWorked, holidayPay: _x.regHolPay+_x.speHolPay, regHolDays, speHolDays, restDayDays:_rdDays, unworkedRegHolDays:_unwRH,
         sss: period==='first_half'?_sssM:0, ph: period==='first_half'?_phM:0, pi: period==='first_half'?_piM:0,
-        tax: period==='second_half'?_taxM:0, loanDeduction: _halfLoan };
+        tax: period==='second_half'?_taxH2:0, loanDeduction: _halfLoan };
       pay.totalDeductions = Math.round((pay.sss+pay.ph+pay.pi+pay.tax+pay.loanDeduction+(_x.lateDeduction||0))*100)/100;
       pay.deferredDeductions = Math.max(Math.round((pay.totalDeductions-pay.gross)*100)/100, 0);
       pay.net = Math.max(Math.round((pay.gross-pay.totalDeductions)*100)/100, 0);
@@ -7891,7 +7986,7 @@ async function _monthPayrollByBranch(month){
       const otRegHol= recs.filter(r=>_isWorkedRec(r)&&(getHolidayType(r.date)||r.holiday)==='Regular Holiday').reduce((s,r)=>s+parseFloat(r.ot_hours||0),0); // v70
       const otSpeHol= recs.filter(r=>_isWorkedRec(r)&&(getHolidayType(r.date)||r.holiday)==='Special Holiday').reduce((s,r)=>s+parseFloat(r.ot_hours||0),0); // v70
       const _wd     = new Set(recs.filter(_isWorkedRec).map(r=>r.date)); // v100
-      const _unwRH  = (dp+abs+hd>0) ? getHolidays().filter(h=>h.type==='RH' && h.date.startsWith(month) && !_wd.has(h.date)).length : 0; // v70
+      const _unwRH  = (dp+abs+hd>0) ? _rhPayableDates(eid, recs, month+'-01', _lastDayOfMonth(month), e).length : 0; // v70, v113
       // v95: Rest Day pay — this engine (Owner's cross-branch Payroll Summary
       // and Branch Detail drill-down) was never updated when Rest Day pay
       // shipped in v91, so it under-reported gross/net for anyone who worked a
